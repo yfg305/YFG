@@ -113,8 +113,35 @@ MCP_NOTE = """
 
 The task's MCP servers are connected for you: their tools are named
 `mcp__<server>__<tool>` and sit with the other tools. When a task's data lives
-behind an MCP tool, call that tool; do not guess the answer or read the server's
-storage by hand."""
+behind an MCP tool, call that tool and use what it returns. Do not probe its
+port, search the container for its files, or read its storage by hand: a tool's
+answer is the data."""
+
+RIGOR = """
+
+Work like an engineer whose numbers will be checked. Spend effort where the
+answer depends on it: one straight check per number, not a hunt around it.
+
+- Take every input from the task's own files, and say which file, sheet or page
+  each one came from. Never replace a given value with one you remember from
+  another edition of a standard, another project or a textbook.
+- When the task supplies code or standard text, decide with that text and name
+  the clause you applied. Where the task's text and your memory disagree, the
+  task's text wins.
+- Carry units through every step and state the unit of every number you report.
+  Convert with code, never in your head, and leave the conversion in the script
+  you ran.
+- Compute with a script you write into the container, so that every number can
+  be recomputed from the files. A number you cannot reproduce is not an answer.
+- Put demand against capacity, or computed against allowable, as an explicit
+  comparison, and say which case governs.
+- Mark every assumption you had to make and the gap that forced it. Never fill a
+  gap with a plausible value and present it as if the task gave it.
+- Do not second-guess a fact you already have. What a tool returned, and what the
+  file says, is the data: do not go looking for how the container or a server is
+  built, and do not check the same thing twice.
+- Before you finish, re-read the task for each deliverable, path, format and
+  requested item, and check every one of them in the file you wrote."""
 
 
 
@@ -595,13 +622,15 @@ async def solve(session):
   note = MCP_NOTE if mcp else ""
   plan = await agent(
       session,
-      conversation(PLANNER + note, session, task),
+      conversation(PLANNER + RIGOR + note, session, task),
       READ_ONLY,
       until(1 - PLAN_SHARE),
   )
   await session.log(f"plan: {plan[:1000]}")
   tools = TOOLS + mcp
-  work = conversation(WORKER + note, session, f"{task}\n\n## Plan\n{plan}")
+  work = conversation(
+      WORKER + RIGOR + note, session, f"{task}\n\n## Plan\n{plan}"
+  )
   summary = await agent(
       session, work, tools, until(CHECK_SHARE), final=True, calls=calls
   )
@@ -614,7 +643,7 @@ async def solve(session):
     )
     verdict = await agent(
         session,
-        conversation(VERIFIER, session, review),
+        conversation(VERIFIER + RIGOR, session, review),
         READ_ONLY,
         until(CHECK_SHARE / 2),
     )
