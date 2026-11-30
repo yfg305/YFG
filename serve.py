@@ -25,6 +25,10 @@
 
 The planner and verifier receive only `bash` and `read_file` and are instructed
 not to modify any files.
+
+The task's MCP servers are connected when the session starts. Every tool they
+expose is offered to the worker as `mcp__<server>__<tool>`, and its result is
+returned to the model like any other tool output.
 """
 
 import asyncio
@@ -105,6 +109,14 @@ it against the task: the path, the format, every part the task asks for, and the
 create or change any file. If everything holds, reply with the single word PASS and nothing else. Otherwise reply \
 with a numbered list of the gaps, each specific enough to fix."""
 
+MCP_NOTE = """
+
+The task's MCP servers are connected for you: their tools are named
+`mcp__<server>__<tool>` and sit with the other tools. When a task's data lives
+behind an MCP tool, call that tool; do not guess the answer or read the server's
+storage by hand."""
+
+
 
 def tool(name, description, **params):
   """Builds an OpenAI function-tool definition dictionary.
@@ -146,6 +158,109 @@ TOOLS = [
     ),
 ]
 READ_ONLY = TOOLS[:2]
+
+# A tool the task's MCP server exposes is named `mcp__<server>__<tool>`, which
+# keeps the model's tool names flat and says where each one comes from.
+MCP_PREFIX = "mcp__"
+# a server's tools are listed once per session; this is the longest we wait
+MCP_TIMEOUT_SEC = 120
+
+
+def mcp_name(server, tool_name):
+  """Builds the flat function name for an MCP tool.
+
+  Args:
+    server: The MCP server's name from the task message.
+    tool_name: The tool name the server reports.
+
+  Returns:
+    A name matching `^[A-Za-z0-9_-]{1,64}$`, as function names must.
+  """
+  raw = f"{MCP_PREFIX}{server}__{tool_name}"
+  return re.sub(r"[^A-Za-z0-9_-]", "_", raw)[:64]
+
+
+async def connect_mcp(session):
+  """Opens every MCP server the task sends and lists its tools.
+
+  A server that cannot be reached is logged and skipped, so the task still
+  runs on the built-in tools alone.
+
+  Args:
+    session: Active `taskbridge.Session` for the task.
+
+  Returns:
+    A pair `(tools, calls)`: OpenAI function-tool definitions to offer the
+    model, and a mapping from each function name to its `(client, tool name)`.
+  """
+  tools, calls = [], {}
+  for spec in session.mcp_servers:
+    server = str(spec.get("name") or "")
+    url = str(spec.get("url") or "")
+    if not server or not url:
+      continue
+    client = taskbridge.MCPClient(session, url, timeout_sec=MCP_TIMEOUT_SEC)
+    try:
+      await client.initialize()
+      listed = await client.list_tools()
+    except (taskbridge.MCPError, taskbridge.TaskError, ValueError) as exc:
+      await session.log(
+          f"mcp {server}: unavailable ({type(exc).__name__}: {exc})"
+      )
+      continue
+    for entry in listed:
+      name = mcp_name(server, entry["name"])
+      schema = dict(entry["inputSchema"])
+      schema.setdefault("type", "object")
+      schema.setdefault("properties", {})
+      tools.append({
+          "type": "function",
+          "function": {
+              "name": name,
+              "description": (
+                  f"MCP tool {entry['name']} on the task's {server} server. "
+                  f"{entry['description']}"
+              )[:1024],
+              "parameters": schema,
+          },
+      })
+      calls[name] = (client, entry["name"])
+    await session.log(
+        f"mcp {server}: {len(listed)} tool(s): "
+        + ", ".join(e["name"] for e in listed)
+    )
+  return tools, calls
+
+
+def mcp_result(result):
+  """Renders a `tools/call` result as the text the model reads.
+
+  Args:
+    result: The `tools/call` result dictionary from the MCP server.
+
+  Returns:
+    The concatenated text blocks, or the structured content when there are
+    none; an error is reported as such.
+  """
+  parts = []
+  content = result.get("content")
+  for item in content if isinstance(content, list) else []:
+    if not isinstance(item, dict):
+      continue
+    if item.get("type") == "text":
+      parts.append(str(item.get("text") or ""))
+    elif item.get("type") == "resource":
+      inner = item.get("resource")
+      inner = inner if isinstance(inner, dict) else {}
+      parts.append(str(inner.get("text") or inner.get("uri") or "[resource]"))
+    else:
+      parts.append(json.dumps(item, ensure_ascii=False)[:2000])
+  text = "\n".join(p for p in parts if p).strip()
+  if not text and isinstance(result.get("structuredContent"), (dict, list)):
+    text = json.dumps(result["structuredContent"], ensure_ascii=False)
+  if result.get("isError"):
+    return f"error from the MCP tool: {text or 'no detail'}"
+  return text or "(the MCP tool returned nothing)"
 
 
 def clip(text):
@@ -198,7 +313,7 @@ def marked(messages):
   return out
 
 
-async def run_tool(session, fn):
+async def run_tool(session, fn, calls=None):
   """Executes a single tool call in the task container and returns its output.
 
   Rewrites `fn["arguments"]` as canonical JSON (or `"{}"` if invalid) so the
@@ -208,6 +323,7 @@ async def run_tool(session, fn):
   Args:
     session: Active `taskbridge.Session` connected to the task container.
     fn: Function-call dictionary containing `name` and `arguments`.
+    calls: Mapping from MCP function name to `(client, tool name)`.
 
   Returns:
     The clipped tool output or error string to send back to the model.
@@ -237,9 +353,12 @@ async def run_tool(session, fn):
           f"wrote {await session.write_file(args['path'], args['content'])}"
           f" bytes to {args['path']}"
       )
+    if calls and name in calls:
+      client, tool_name = calls[name]
+      return clip(mcp_result(await client.call_tool(tool_name, args)))
     return f"error: there is no tool named {name}"
   # ValueError: content with an unpaired surrogate
-  except (taskbridge.TaskError, KeyError, ValueError) as exc:
+  except (taskbridge.TaskError, taskbridge.MCPError, KeyError, ValueError) as exc:
     return f"error: {type(exc).__name__}: {exc}"
 
 
@@ -327,7 +446,7 @@ def conversation(system, session, prompt):
   ]
 
 
-async def agent(session, messages, tools, until, final=False):
+async def agent(session, messages, tools, until, final=False, calls=None):
   """Runs the tool-calling loop on `messages` until the model answers.
 
   Prompts the model to wrap up immediately once fewer than `until` seconds
@@ -341,6 +460,7 @@ async def agent(session, messages, tools, until, final=False):
     until: Remaining task time threshold (in seconds) at which this step wraps
       up.
     final: Whether to record responses in `session.final_message`.
+    calls: Mapping from MCP function name to `(client, tool name)`.
 
   Returns:
     The final text response produced by this agent step.
@@ -424,7 +544,7 @@ async def agent(session, messages, tools, until, final=False):
       await session.log(
           f"{call['function']['name']} {call['function']['arguments'][:200]}"
       )
-      content = await run_tool(session, call["function"])
+      content = await run_tool(session, call["function"], calls)
       messages.append(
           {"role": "tool", "tool_call_id": call["id"], "content": content}
       )
@@ -471,15 +591,20 @@ async def solve(session):
     return left is None or left - wrap_up >= MIN_STEP_SEC
 
   task = session.instruction
+  mcp, calls = await connect_mcp(session)
+  note = MCP_NOTE if mcp else ""
   plan = await agent(
       session,
-      conversation(PLANNER, session, task),
+      conversation(PLANNER + note, session, task),
       READ_ONLY,
       until(1 - PLAN_SHARE),
   )
   await session.log(f"plan: {plan[:1000]}")
-  work = conversation(WORKER, session, f"{task}\n\n## Plan\n{plan}")
-  summary = await agent(session, work, TOOLS, until(CHECK_SHARE), final=True)
+  tools = TOOLS + mcp
+  work = conversation(WORKER + note, session, f"{task}\n\n## Plan\n{plan}")
+  summary = await agent(
+      session, work, tools, until(CHECK_SHARE), final=True, calls=calls
+  )
   for _ in range(MAX_FIX_ROUNDS):
     if not time_for(until(CHECK_SHARE / 2)):
       break
@@ -509,7 +634,10 @@ async def solve(session):
         ),
     })
     summary = (
-        await agent(session, work, TOOLS, WRAP_UP_SEC, final=True) or summary
+        await agent(
+            session, work, tools, WRAP_UP_SEC, final=True, calls=calls
+        )
+        or summary
     )
   return summary or session.final_message
 
