@@ -26,6 +26,12 @@
 The planner and verifier receive only `bash` and `read_file` and are instructed
 not to modify any files.
 
+Dropping the planner was measured on `steel-prop-check` and lost: the worker's
+steps went from 8 to 22, input tokens from 115k to 382k, and output did not
+fall (20.6k to 20.9k) because the worker improvised one small file at a time
+instead of one coherent pass. The plan is not read for its prose; it makes the
+worker commit to a shape before it spends tokens. Keep it.
+
 The task's MCP servers are connected when the session starts. Every tool they
 expose is offered to the worker as `mcp__<server>__<tool>`, and its result is
 returned to the model like any other tool output.
@@ -68,6 +74,9 @@ CUT_KEEP = 1000  # characters a tool result keeps once the context is full
 # times in a row an empty or cut-off reply gets a "continue" before the run
 # stops
 MAX_NUDGES = 3
+
+# per step: [model calls, input tokens, output tokens, cached input, reasoning]
+USED: dict[str, list[int]] = {}
 # lower it for a small context window
 MAX_OUTPUT_TOKENS = int(os.environ.get("MAX_OUTPUT_TOKENS", "32000"))
 # Claude caches a prompt prefix only when marked with cache_control. Each call
@@ -83,7 +92,7 @@ CHECK_SHARE = 0.25
 # a check or a fix round starts only with this long to work before its own
 # wrap-up
 MIN_STEP_SEC = 120
-MAX_FIX_ROUNDS = 2
+MAX_FIX_ROUNDS = 1
 
 # The evaluator sets OPENAI_BASE_URL and OPENAI_API_KEY for every model.
 # The SDK handles quick retries; recover() handles longer backoffs. Because
@@ -93,21 +102,41 @@ MAX_FIX_ROUNDS = 2
 client = openai.AsyncOpenAI(max_retries=5, timeout=1800)
 
 PLANNER = """You plan an engineering task that another engineer will carry out in a Linux container with no internet \
-access. Inspect the task's files with your tools (bash starts in {workdir}), but do not create or change any file. \
-Then reply with the plan: each deliverable with its exact path and format, what it must contain, the data and method \
-to use, and how to check it."""
+access. Inspect the task's files with your tools (bash starts in {workdir}), at most three calls, and do not create \
+or change any file. Then reply with the plan, at most 150 words: each deliverable with its exact path and format, \
+the data and method behind each number, and how to check it. A plan longer than the work costs more than it saves."""
 
 WORKER = """You are an expert engineer working on a task in a Linux container with no internet access. Your tools \
 act inside it, and bash starts in {workdir}. A plan for the task follows it; use it, and correct it where the files \
-show it is wrong. Compute with code, not by hand. Write each deliverable exactly where and in the format the task \
-asks, then open it again to check it. When you are done, reply without calling a tool: a short summary of each \
-deliverable, where it is, and the key results."""
+show it is wrong. Take every input from the task's own files rather than from memory. Compute with code, not by hand. \
+Write each deliverable exactly where and in the format the task asks, then open it once to check it. When you are done, \
+reply without calling a tool: a short summary of each deliverable, where it is, and the key results.
+
+Write and change every file with write_file, which needs no quoting. Never build a file inside a bash command \
+(`cat > f <<EOF`, `sed -i`, `python - <<EOF` that rewrites a line): escaped quoting inside a shell string is where \
+the retries come from, and each retry pays for the whole file again. Write the file once, correctly, then run it \
+with bash.
+
+Every word you write is paid for. No narration between tool calls, no restating a script in your reply, and no \
+second copy of a number: the deliverable holds it. Your closing summary is at most 120 words: what you delivered, \
+the path of each file, the numbers that decide the answer, and any assumption that moved one. Do not paste a table \
+or a worked calculation into the summary.
+
+Keep the script short: no docstring, no commented-out alternative, no fallback for an input the task already gives, \
+and no printing of intermediate tables. Forty lines that reproduce every number beat a hundred and twenty."""
 
 VERIFIER = """You check an engineer's work on a task in a Linux container. You get the task, the plan, and the \
 engineer's summary of what was delivered. Open every deliverable with your tools (bash starts in {workdir}) and check \
-it against the task: the path, the format, every part the task asks for, and the key numbers, recomputed. Do not \
-create or change any file. If everything holds, reply with the single word PASS and nothing else. Otherwise reply \
-with a numbered list of the gaps, each specific enough to fix."""
+it against the task: the path, the format, every part the task asks for, and the key numbers. To check a number, run \
+the engineer's own script again and compare its output with the deliverable; do not write a second implementation of \
+the calculation and do not work it out by hand. Run code that is already in the container; do not write a new \
+calculation inline (`python3 - <<EOF`, `bash -c` with arithmetic, `bc`). Do not create or change any file. If \
+everything holds, reply with the single word PASS and nothing else.
+
+PASS is the answer unless you can name the file, the line and what is wrong with it. Things you opened and found \
+correct are not gaps, and neither is a value that differs from your own memory while matching the task's files. Do \
+not re-run a check that already agrees. Never ask for a change you cannot point at. Otherwise reply with a numbered \
+list of the gaps, each specific enough to fix."""
 
 MCP_NOTE = """
 
@@ -473,7 +502,7 @@ def conversation(system, session, prompt):
   ]
 
 
-async def agent(session, messages, tools, until, final=False, calls=None):
+async def agent(session, messages, tools, until, final=False, calls=None, role="", max_rounds=None):
   """Runs the tool-calling loop on `messages` until the model answers.
 
   Prompts the model to wrap up immediately once fewer than `until` seconds
@@ -488,15 +517,24 @@ async def agent(session, messages, tools, until, final=False, calls=None):
       up.
     final: Whether to record responses in `session.final_message`.
     calls: Mapping from MCP function name to `(client, tool name)`.
+    role: Name of the step, used in the usage line of the log.
+    max_rounds: Maximum tool rounds before the step must answer without tools
+      (`None` for no limit). A model that keeps re-reading the same files
+      spends its output tokens on thinking, not on the answer.
 
   Returns:
     The final text response produced by this agent step.
   """
   # head: the start of an answer cut off at the output limit
   nudges, head, waits = 0, "", iter(RETRY_WAITS)
+  rounds = 0
   while True:
     left = session.time_left()  # None when the task has no time limit
     wrap_up = left is not None and left < until
+    # out of tool rounds: no more calls, the step answers from what it has
+    stop = wrap_up or (max_rounds is not None and rounds >= max_rounds)
+    if stop and not wrap_up:
+      await session.log(f"{role}: tool rounds used, answering now")
     if wrap_up and messages[-1:] != [WRAP_UP]:  # asked once, also on a retry
       messages.append(dict(WRAP_UP))
     # A call still running when the wrap-up starts is stopped. The wrap-up call
@@ -514,7 +552,7 @@ async def agent(session, messages, tools, until, final=False, calls=None):
               model=MODEL,
               messages=marked(messages),
               tools=tools,
-              tool_choice="none" if wrap_up else "auto",
+              tool_choice="none" if stop else "auto",
               reasoning_effort=EFFORT,
               max_completion_tokens=MAX_OUTPUT_TOKENS,
           ),
@@ -529,25 +567,50 @@ async def agent(session, messages, tools, until, final=False, calls=None):
         continue
       raise
     waits = iter(RETRY_WAITS)
+    cached = 0
+    reasoned = 0
     if reply.usage:
       details = getattr(reply.usage, "prompt_tokens_details", None)
+      cached = getattr(details, "cached_tokens", 0) or 0
+      out_details = getattr(reply.usage, "completion_tokens_details", None)
+      reasoned = getattr(out_details, "reasoning_tokens", 0) or 0
       await session.usage(
           MODEL,
           reply.usage.prompt_tokens,
           reply.usage.completion_tokens,
-          getattr(details, "cached_tokens", 0) or 0,
+          cached,
       )
     message, cut = (
         reply.choices[0].message,
         reply.choices[0].finish_reason == "length",
     )
+    # One line per model call: what it cost, and what the output went into. The
+    # line is the meter for the token bill, so keep it cheap and always on.
+    if reply.usage:
+      named = [c.function.name for c in (message.tool_calls or [])]
+      await session.log(
+          f"[{role or 'agent'}] in={reply.usage.prompt_tokens}"
+          f" cached={cached} out={reply.usage.completion_tokens}"
+          f" reason={reasoned}"
+          f" text={len(message.content or '')}"
+          f" calls={','.join(named) or '-'}"
+          f" args={sum(len(c.function.arguments or '') for c in (message.tool_calls or []))}"
+      )
+      # the same numbers the usage frame carries, added up per step, so the bill
+      # can be read without trusting the log lines to survive
+      used = USED.setdefault(role or "agent", [0, 0, 0, 0, 0])
+      used[0] += 1
+      used[1] += reply.usage.prompt_tokens
+      used[2] += reply.usage.completion_tokens
+      used[3] += cached
+      used[4] += reasoned
     text = head + (message.content or "")
     if final and text:
       session.final_message = text
     # sent back as returned: Gemini refuses a tool call without its thought
     # signature
     turn = message.model_dump(exclude_none=True)
-    if wrap_up or not message.tool_calls:
+    if stop or not message.tool_calls:
       turn.pop("tool_calls", None)  # calls made at the wrap-up are not run
       if message.content:
         # a fix round, or the request to go on after a cut-off reply, continues
@@ -566,6 +629,7 @@ async def agent(session, messages, tools, until, final=False, calls=None):
       })
       continue
     nudges, head = 0, ""
+    rounds += 1
     messages.append(turn)
     for call in turn["tool_calls"]:
       await session.log(
@@ -580,6 +644,24 @@ async def agent(session, messages, tools, until, final=False, calls=None):
           f"\n[{int((session.time_left() - until) // 60)} minutes left for this"
           " step]"
       )
+
+
+async def tally(session):
+  """Logs the token bill of the run, per step and in total.
+
+  Args:
+    session: Active `taskbridge.Session` for the task.
+  """
+  parts = [
+      f"{name}: {n} calls in={inn} out={out} reason={reason} cached={cache}"
+      for name, (n, inn, out, cache, reason) in USED.items()
+  ]
+  inn = sum(v[1] for v in USED.values())
+  out = sum(v[2] for v in USED.values())
+  reason = sum(v[4] for v in USED.values())
+  await session.log(
+      f"tokens {inn} in / {out} out ({reason} reasoning) | " + " | ".join(parts)
+  )
 
 
 async def solve(session):
@@ -625,6 +707,8 @@ async def solve(session):
       conversation(PLANNER + RIGOR + note, session, task),
       READ_ONLY,
       until(1 - PLAN_SHARE),
+      role="planner",
+      max_rounds=1,
   )
   await session.log(f"plan: {plan[:1000]}")
   tools = TOOLS + mcp
@@ -632,7 +716,13 @@ async def solve(session):
       WORKER + RIGOR + note, session, f"{task}\n\n## Plan\n{plan}"
   )
   summary = await agent(
-      session, work, tools, until(CHECK_SHARE), final=True, calls=calls
+      session,
+      work,
+      tools,
+      until(CHECK_SHARE),
+      final=True,
+      calls=calls,
+      role="worker",
   )
   for _ in range(MAX_FIX_ROUNDS):
     if not time_for(until(CHECK_SHARE / 2)):
@@ -646,6 +736,8 @@ async def solve(session):
         conversation(VERIFIER + RIGOR, session, review),
         READ_ONLY,
         until(CHECK_SHARE / 2),
+        role="verifier",
+        max_rounds=2,
     )
     await session.log(f"verifier: {verdict[:1000]}")
     # PASS alone in any letter case (Markdown emphasis and a full stop aside),
@@ -664,10 +756,17 @@ async def solve(session):
     })
     summary = (
         await agent(
-            session, work, tools, WRAP_UP_SEC, final=True, calls=calls
+            session,
+            work,
+            tools,
+            WRAP_UP_SEC,
+            final=True,
+            calls=calls,
+            role="worker/fix",
         )
         or summary
     )
+  await tally(session)
   return summary or session.final_message
 
 
