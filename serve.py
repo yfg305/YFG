@@ -94,12 +94,22 @@ CHECK_SHARE = 0.25
 MIN_STEP_SEC = 120
 MAX_FIX_ROUNDS = 1
 
-# The evaluator sets OPENAI_BASE_URL and OPENAI_API_KEY for every model.
-# The SDK handles quick retries; recover() handles longer backoffs. Because
-# calls are non-streaming, a max-effort response can take over 15 minutes
+# The evaluator sets OPENAI_BASE_URL and OPENAI_API_KEY for every model, and no
+# other header. A proxy on your own machine can route on a header of its own,
+# named in MODEL_EXTRA_HEADERS as a JSON object; the evaluation environment does
+# not set that variable, so there this leaves the client exactly as the
+# evaluator configures it. The SDK handles quick retries; recover() handles
+# longer backoffs.
+# Because calls are non-streaming, a max-effort response can take over 15 minutes
 # before any bytes arrive, so the timeout matches the egress proxy's 30-minute
 # idle limit.
-client = openai.AsyncOpenAI(max_retries=5, timeout=1800)
+try:
+    EXTRA_HEADERS = json.loads(os.environ.get("MODEL_EXTRA_HEADERS") or "{}")
+except ValueError:
+    EXTRA_HEADERS = {}
+client = openai.AsyncOpenAI(
+    max_retries=5, timeout=1800, default_headers=EXTRA_HEADERS or None
+)
 
 PLANNER = """You plan an engineering task that another engineer will carry out in a Linux container with no internet \
 access. Inspect the task's files with your tools (bash starts in {workdir}), at most three calls, and do not create \
